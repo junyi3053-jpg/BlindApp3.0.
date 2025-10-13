@@ -1,4 +1,4 @@
-package com.example.fyp;
+package com.example.BP;
 //porcupine ai acc:porcupine3053@gmail.com/ github: porcupine3053-jun/apikey:sRuYbmbPoyXLK10jDnAB+oAKDD8bQrn5nrKGbBAjRkBhJhYm5ZtmDQ==
 
 // ===== ANDROID CORE =====
@@ -23,6 +23,7 @@ import android.os.Vibrator;
 import android.provider.ContactsContract;
 import android.speech.RecognizerIntent;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
 import android.widget.Button;
 import android.widget.TextView;
@@ -72,9 +73,8 @@ public class MainActivity extends AppCompatActivity {
     private ActivityResultLauncher<Intent> speechLauncher;
 
     // --- State ---
-    private String currentAction = null; // "call", "dial", "add_contact", "news"
+    private String currentAction = null; // "dial", "news", "settings", ...
     private int stepIndex = 0;
-    private String tempName = null;
     private String tempNumber = null;
 
     // --- News ---
@@ -83,28 +83,31 @@ public class MainActivity extends AppCompatActivity {
 
     // --- Config ---
     private final float DEFAULT_SPEECH_RATE = 0.8f;
+    private final String DEFAULT_WEATHER_CITY = "Kuala Lumpur";
+    private final String OPENWEATHER_API_KEY = "f5634d868d81e4694de681e417dbbb16"; // <-- your latest key
 
     // --- pico ---
     private PorcupineManager porcupineManager;
     // --- vibrate ---
-    // 🔔 Unique vibration patterns (milliseconds on/off)
-    private static final long[] VIBRATE_HOTWORD = {0, 100, 100};             // short double
-    private static final long[] VIBRATE_CALL = {0, 300, 150, 300};           // two medium buzz
-    private static final long[] VIBRATE_CONTACT = {0, 150, 80, 150, 80, 150}; // triple short
-    private static final long[] VIBRATE_NEWS = {0, 500};                     // single long
-    private static final long[] VIBRATE_BATTERY_WARNING = {0, 600, 200, 600}; // two long buzzes
-    private static final long[] VIBRATE_WEATHER = {0, 100, 100, 100, 100, 100}; // dotted (rain-like)
-    private static final long[] VIBRATE_MENU = {0, 100, 50, 200};            // short + medium
-    private static final long[] VIBRATE_ERROR = {0, 800};                    // very long single
-    private static final long[] VIBRATE_VOLUME = {0, 200, 50, 200};   // two medium buzzes
-    private static final long[] VIBRATE_SPEECH = {0, 400};            // long buzz
-    private static final long[] VIBRATE_NAME = {0, 100, 50, 300};     // short + long buzz
-    private static final long[] VIBRATE_SUCCESS = {0, 50, 50, 50};    // quick confirmation
+    private static final long[] VIBRATE_HOTWORD = {0, 100, 100};
+    private static final long[] VIBRATE_NEWS = {0, 500};
+    private static final long[] VIBRATE_BATTERY_WARNING = {0, 600, 200, 600};
+    private static final long[] VIBRATE_WEATHER = {0, 100, 100, 100, 100, 100};
+    private static final long[] VIBRATE_MENU = {0, 100, 50, 200};
+    private static final long[] VIBRATE_ERROR = {0, 800};
+    private static final long[] VIBRATE_VOLUME = {0, 200, 50, 200};
+    private static final long[] VIBRATE_SPEECH = {0, 400};
+    private static final long[] VIBRATE_NAME = {0, 100, 50, 300};
+    private static final long[] VIBRATE_SUCCESS = {0, 50, 50, 50};
+
     //--- settings ---
     private String userName = "User"; //dafault name
     private float speechRate = 1.0f;
     private int volumeLevel = 7;
 
+    // Battery warnings
+    private boolean lowBaterryWarned = false;
+    private boolean criticalBatteryWarned = false;
 
     // =========================================================
     // LIFECYCLE
@@ -121,7 +124,6 @@ public class MainActivity extends AppCompatActivity {
         }else{
             initPorcupine();
         }
-
 
         tvResult = findViewById(R.id.tvResult);
         btnSpeak = findViewById(R.id.btnSpeak);
@@ -161,12 +163,16 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onDone(String utteranceId) {
                         runOnUiThread(() -> {
+                            // start voice input after certain utterances so user can reply
                             if ("guide".equals(utteranceId) || "reset".equals(utteranceId)
                                     || "time_response".equals(utteranceId)
                                     || "date_response".equals(utteranceId)
-                                    || "weather_response".equals(utteranceId)) {
+                                    || "weather_response".equals(utteranceId)
+                                    || "news_response".equals(utteranceId)
+                                    || "dial_prompt".equals(utteranceId)) {
                                 startVoiceInput();
                             } else if (currentAction != null) {
+                                // If we're in a flow (like dial), start listening after the prompt finished
                                 startVoiceInput();
                             }
                         });
@@ -187,11 +193,13 @@ public class MainActivity extends AppCompatActivity {
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.RECORD_AUDIO}, 1);
         }
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            // request later when needed; we also pre-request here for convenience
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CALL_PHONE}, 2);
         }
 
         btnSpeak.setOnClickListener(v -> startVoiceInput());
     }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -199,8 +207,6 @@ public class MainActivity extends AppCompatActivity {
             initPorcupine();
         }
     }
-
-
 
     @Override
     protected void onDestroy() {
@@ -210,11 +216,10 @@ public class MainActivity extends AppCompatActivity {
             try {
                 porcupineManager.stop();
             } catch (PorcupineException e) {
-                Log.e("Porcupine","Init failed:" + e.getMessage(),e);
-                Toast.makeText(this,"Porcupine init failed:" + e.getMessage(),Toast.LENGTH_LONG).show();
-                throw new RuntimeException(e);
+                Log.e("Porcupine","Stop failed:" + e.getMessage(),e);
             }
             porcupineManager.delete();
+            porcupineManager = null;
         }
         try {
             unregisterReceiver(getBatteryReceiver);
@@ -229,6 +234,11 @@ public class MainActivity extends AppCompatActivity {
     // =========================================================
 
     //===== pico service =====
+    private void stopPorcupine() throws PorcupineException {
+        if (porcupineManager != null) {
+            porcupineManager.stop();
+        }
+    }
     private void initPorcupine() {
         try {
             String keywordPath = getAssetFilePath(this, "hey-bp_en_android_v3_0_0.ppn");
@@ -248,10 +258,24 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "Porcupine failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
-    public void onHotwordDetected() {
+    public void onHotwordDetected() throws PorcupineException {
         vibratePattern(VIBRATE_HOTWORD);
-        speakText("Yes, I'm listening.", "hotword");
-        startVoiceInput();
+        stopPorcupine();
+        tts.speak("Yes, I'm listening", TextToSpeech.QUEUE_FLUSH, null, "LISTEN_READY");
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) { }
+
+            @Override
+            public void onDone(String utteranceId) {
+                if ("LISTEN_READY".equals(utteranceId)) {
+                    runOnUiThread(() -> startVoiceInput());
+                }
+            }
+
+            @Override
+            public void onError(String utteranceId) { }
+        });
     }
 
     private String getAssetFilePath(Context context, String assetName) throws IOException {
@@ -336,142 +360,34 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-
-    private void repeatLastStep() {
-        if ("call".equals(currentAction)) {
-            if (stepIndex == 1) {
-                speakText("Tell me the name.", "reset");
-            } else if (stepIndex == 2) {
-                speakText("Did you say " + tempName + "?", "reset");
-            } else if (stepIndex == 3) {
-                speakText("Call failed. Say again to retry, or say later to return to menu.", "reset");
-            }
-        } else if ("dial".equals(currentAction)) {
-            if (stepIndex == 1) {
-                speakText("Tell me the digits.", "reset");
-            } else if (stepIndex == 2) {
-                speakConfirm("Did you say " + tempNumber + "?");
-            } else if (stepIndex == 3) {
-                speakText("Call failed. Say again to retry, or say later to return to menu.", "reset");
-            }
-        } else if ("add_contact".equals(currentAction)) {
-            if (stepIndex == 1) {
-                speakText("Tell me the contact name.", "reset");
-            } else if (stepIndex == 2) {
-                speakText("Now tell me the number for " + tempName, "reset");
-            } else if (stepIndex == 3) {
-                speakText("Did you say " + tempName + " with number " + tempNumber + "?", "reset");
-            }
-        }
-    }
-
-    private String cleanNumber(String input) {
-        return input.replaceAll("[^0-9]", "");
-    }
-
-    private boolean isValidMalaysiaNumber(String number) {
-        return number.matches("^0\\d{9,10}$");
-    }
-
     private void resetCallFlow() {
         vibratePattern(VIBRATE_MENU);
         currentAction = null;
         stepIndex = 0;
-        tempName = null;
         tempNumber = null;
         guideUserMenu();
     }
 
-    private void saveContact(String name, String number) {
-        vibratePattern(VIBRATE_CONTACT);
-        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.WRITE_CONTACTS)
-                != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this,
-                    new String[]{Manifest.permission.WRITE_CONTACTS}, 4);
-            speakText("Please grant contacts permission and try again.", "reset");
-            return;
+    // Number utilities
+    private String cleanNumber(String input) {
+        if (input == null) return "";
+        // Remove all non-digit and non-plus characters
+        String cleaned = input.replaceAll("[^0-9+]", "");
+        // Convert +60 to local 0 prefix if present
+        if (cleaned.startsWith("+60")) {
+            cleaned = "0" + cleaned.substring(3);
         }
-
-        ArrayList<ContentProviderOperation> ops = new ArrayList<>();
-
-        ops.add(ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
-                .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
-                .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
-                .build());
-
-        // Name
-        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-                .withValue(ContactsContract.Data.MIMETYPE,
-                        ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
-                .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, name)
-                .build());
-
-        // Phone Number
-        ops.add(ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-                .withValue(ContactsContract.Data.MIMETYPE,
-                        ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, number)
-                .withValue(ContactsContract.CommonDataKinds.Phone.TYPE,
-                        ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE)
-                .build());
-        try {
-            getContentResolver().applyBatch(ContactsContract.AUTHORITY, ops);
-            speakText("Contact saved successfully. Returning to menu.", "reset");
-            resetCallFlow();
-        } catch (Exception e) {
-            speakText("Failed to save contact. Returning to menu.", "reset");
+        // If it starts with "60" (no plus) convert as well
+        if (cleaned.startsWith("60") && cleaned.length() > 2) {
+            cleaned = "0" + cleaned.substring(2);
         }
+        return cleaned;
     }
 
-    private String findMatchingContact(String spokenName) {
-        SharedPreferences prefs = getSharedPreferences("contacts", MODE_PRIVATE);
-        for (String key : prefs.getAll().keySet()) {
-            if (spokenName.contains(key) || key.contains(spokenName)) {
-                return prefs.getString(key, null);
-            }
-        }
-        return null;
-    }
-
-    private boolean makePhoneCall(String phoneNumber) {
-        try {
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CALL_PHONE}, 2);
-                speakText("Please grant call permission and try again", "reset");
-                return false;
-            }
-            Intent intent = new Intent(Intent.ACTION_CALL);
-            intent.setData(Uri.parse("tel:" + phoneNumber));
-            startActivity(intent);
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private String getContactNumber(String name) {
-        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.READ_CONTACTS)
-                != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this,
-                    new String[]{Manifest.permission.READ_CONTACTS}, 3);
-            speakText("Please grant contacts permission and try again.", "reset");
-            return null;
-        }
-
-        String phoneNumber = null;
-        Uri uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI;
-        String[] projection = {ContactsContract.CommonDataKinds.Phone.NUMBER};
-        String selection = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?";
-        String[] selectionArgs = {"%" + name + "%"};
-
-        try (Cursor cursor = getContentResolver().query(uri, projection, selection, selectionArgs, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                phoneNumber = cursor.getString(0);
-            }
-        }
-        return phoneNumber;
+    private boolean isValidMalaysiaNumber(String number) {
+        if (number == null) return false;
+        // Accept numbers starting with 0 and having 10 or 11 digits (0XXXXXXXXX or 0XXXXXXXXXX)
+        return number.matches("^0\\d{9,10}$");
     }
 
     // =========================================================
@@ -480,9 +396,8 @@ public class MainActivity extends AppCompatActivity {
     private void guideUserMenu() {
         speakText("Hello " + userName + ". How can I help you? "
                 + "You can say: tell me the time, tell me the date, check the weather in a city, "
-                + "call, dial, add contact, news, battery status, or settings.", "guide");
+                + "dial, news, battery status, or settings.", "guide");
     }
-
 
     private void startVoiceInput() {
         Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
@@ -496,43 +411,70 @@ public class MainActivity extends AppCompatActivity {
     // =========================================================
     private void fetchWeather(String city) {
         vibratePattern(VIBRATE_WEATHER);
+        if (city == null || city.trim().isEmpty()) {
+            city = DEFAULT_WEATHER_CITY;
+        }
+        final String qCity = city.trim();
+
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Handler handler = new Handler(Looper.getMainLooper());
         executor.execute(() -> {
+            HttpURLConnection connection = null;
             try {
-                String apiKey = "49fdb54f6a3ef012fda900f7c217a9a3";
-                String apiUrl = "https://api.openweathermap.org/data/2.5/weather?q=" + city + "&appid=" + apiKey + "&units=metric";
-                HttpURLConnection connection = (HttpURLConnection) new URL(apiUrl).openConnection();
-                connection.setRequestMethod("GET");
+                String apiKey = OPENWEATHER_API_KEY;
+                String apiUrl = "https://api.openweathermap.org/data/2.5/weather?q=" +
+                        java.net.URLEncoder.encode(qCity, "UTF-8") +
+                        "&appid=" + apiKey + "&units=metric";
 
-                BufferedReader reader = new BufferedReader(new InputStreamReader(connection.getInputStream()));
-                StringBuilder result = new StringBuilder();
-                String line;
-                while ((line = reader.readLine()) != null) result.append(line);
+                URL url = new URL(apiUrl);
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setRequestMethod("GET");
+                connection.setConnectTimeout(8000);
+                connection.setReadTimeout(8000);
+
+                int code = connection.getResponseCode();
+                if (code != 200) {
+                    final int responseCode = code;
+                    handler.post(() -> speakText("Sorry, I couldn't retrieve weather. API returned " + responseCode, "weather_response"));
+                    return;
+                }
+
+                String response = readStream(connection);
 
                 handler.post(() -> {
                     try {
-                        JSONObject json = new JSONObject(result.toString());
-                        JSONObject main = json.getJSONObject("main");
-                        double temp = main.getDouble("temp");
-                        int humidity = main.getInt("humidity");
-                        String description = json.getJSONArray("weather").getJSONObject(0).getString("description");
-                        speakText("In " + city + ", it is currently " + description + " with " + temp + " degrees Celsius and " + humidity + " percent humidity. Say start to return to menu.", "weather_response");
+                        JSONObject json = new JSONObject(response);
+                        JSONObject main = json.optJSONObject("main");
+                        if (main == null) {
+                            speakText("Sorry, I couldn't find temperature data for " + qCity, "weather_response");
+                            return;
+                        }
+                        double temp = main.optDouble("temp", Double.NaN);
+                        int humidity = main.optInt("humidity", -1);
+                        String description = "";
+                        if (json.has("weather") && json.getJSONArray("weather").length() > 0) {
+                            description = json.getJSONArray("weather").getJSONObject(0).optString("description", "");
+                        }
+
+                        String speak = "In " + qCity + ", it is currently " + description + " with " + temp + " degrees Celsius";
+                        if (humidity >= 0) speak += " and " + humidity + " percent humidity.";
+                        else speak += ".";
+                        speak += " Say start to return to menu.";
+                        speakText(speak, "weather_response");
                     } catch (Exception e) {
                         speakText("Sorry, I couldn't parse the weather information.", "weather_response");
                     }
                 });
             } catch (Exception e) {
+                Log.e("MainActivity", "fetchWeather error", e);
                 handler.post(() -> speakText("Sorry, I couldn't retrieve the weather.", "weather_response"));
+            } finally {
+                if (connection != null) connection.disconnect();
             }
         });
     }
 
     //=== BATTERY STATUS ===//
-    //Track if already warned
-    private boolean lowBaterryWarned = false;
-    private boolean criticalBatteryWarned = false;
-
     private BroadcastReceiver getBatteryReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -540,23 +482,25 @@ public class MainActivity extends AppCompatActivity {
             int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
 
+            if (level < 0 || scale <= 0) return;
+
             float batteryPct = (level / (float) scale) * 100;
 
             // Reset warning flags if battery is charging or above 30%
             if (status != BatteryManager.BATTERY_STATUS_CHARGING && batteryPct >= 30) {
                 lowBaterryWarned = false;
                 criticalBatteryWarned = false;
-                return;
             }
+
             //Warn at 20 %
             if (batteryPct <= 20 && !lowBaterryWarned) {
-                speakText("Warning. Battery is low. Only " + (int) batteryPct + "percent remaining.", "battery_warning");
+                speakText("Warning. Battery is low. Only " + (int) batteryPct + " percent remaining.", "battery_warning");
                 lowBaterryWarned = true;
                 vibratePattern(VIBRATE_BATTERY_WARNING);
             }
             //Extra warning at 10%
             if (batteryPct <= 10 && !criticalBatteryWarned) {
-                speakText("Warning. Battery is critically low. Only " + (int) batteryPct + "percent remaining.", "battery_warning");
+                speakText("Warning. Battery is critically low. Only " + (int) batteryPct + " percent remaining.", "battery_warning");
                 criticalBatteryWarned = true;
                 vibratePattern(VIBRATE_BATTERY_WARNING);
             }
@@ -572,12 +516,17 @@ public class MainActivity extends AppCompatActivity {
             int scale = batteryStatus.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             int status = batteryStatus.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
 
+            if (level < 0 || scale <= 0) {
+                speakText("Sorry, I couldn't retrieve the battery status.", "battery_response");
+                return;
+            }
+
             float batteryPct = (level / (float) scale) * 100;
 
             String statusText;
             switch (status) {
                 case BatteryManager.BATTERY_STATUS_CHARGING:
-                    statusText = "Charging";
+                    statusText = "charging";
                     break;
                 case BatteryManager.BATTERY_STATUS_FULL:
                     statusText = "fully charged";
@@ -587,7 +536,7 @@ public class MainActivity extends AppCompatActivity {
                     break;
             }
 
-            speakText("The battery is at " + (int) batteryPct + " percent and is currently " + statusText + ". ", "battery_response");
+            speakText("The battery is at " + (int) batteryPct + " percent and is currently " + statusText + ". Say start to return to menu.", "battery_response");
         } else {
             speakText("Sorry, I couldn't retrieve the battery status.", "battery_response");
         }
@@ -600,7 +549,7 @@ public class MainActivity extends AppCompatActivity {
         Handler handler = new Handler(Looper.getMainLooper());
         executor.execute(() -> {
             try {
-                String apiKey = "dc7742d40f80892f57e74d946a08dfc1"; // replace with your key
+                String apiKey = "dc7742d40f80892f57e74d946a08dfc1"; // replace with your key if needed
                 String apiUrl = "https://gnews.io/api/v4/top-headlines?token=" + apiKey + "&lang=en&country=my";
 
                 if (category != null && !category.isEmpty()) {
@@ -675,16 +624,14 @@ public class MainActivity extends AppCompatActivity {
             //Play a short beep as confirmation
             ToneGenerator toneGen = new ToneGenerator(AudioManager.STREAM_MUSIC,100);
             if(volume > oldVolume){
-                //higher pitch tone for volume increase
-                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 150); // 150ms beep)
+                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP2, 150);
             }else if (volume < oldVolume){
-                //lower pitch tone for volume decrease
-                toneGen.startTone(ToneGenerator.TONE_CDMA_LOW_PBX_L, 150); // 150ms beep
+                toneGen.startTone(ToneGenerator.TONE_CDMA_LOW_PBX_L, 150);
             }else {
-                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 150); // 150ms beep
+                toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 150);
             }
             //TTS Confirmation
-            speakText("Volume set to " + (int)(volume * 100) +"percent.","reset");
+            speakText("Volume set to " + (int)(volume * 100) +" percent.","reset");
         }
         savePreferences();
     }
@@ -713,134 +660,91 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // =========================================================
-    // CALL / DIAL / ADD CONTACT FLOW
+    // DIAL FLOW (voice-prompted and automatic call)
     // =========================================================
-    private void handleCallFlow(String userSpeech) {
-        vibratePattern(VIBRATE_CALL);
-        userSpeech = userSpeech.toLowerCase();
-        if (userSpeech.contains("cancel") || userSpeech.contains("menu")) {
-            speakText("Cancelled. Returning to main menu.", "reset");
+    private void startDialFlow() {
+        // Set the state to expect a number
+        currentAction = "dial";
+        stepIndex = 1;
+        tempNumber = null;
+        vibratePattern(VIBRATE_SPEECH);
+        // Prompt user by voice to say the number
+        speakText("Please say the number you want to dial.", "dial_prompt");
+        // startVoiceInput() will be triggered automatically when the TTS "dial_prompt" is done (onDone)
+    }
+
+    private void handleDialResponse(String userSpeech) {
+        if (userSpeech == null) {
+            speakText("I didn't hear a number. Returning to menu.", "reset");
+            resetCallFlow();
+            return;
+        }
+        // Clean and extract digits
+        String cleaned = cleanNumber(userSpeech);
+        tempNumber = cleaned;
+
+        if (tempNumber.isEmpty()) {
+            speakText("I couldn't find any digits. Returning to menu.", "reset");
             resetCallFlow();
             return;
         }
 
-        if (currentAction == null) {
-            if (userSpeech.contains("call")) {
-                currentAction = "call";
-                stepIndex = 1;
-                speakText("Tell me the name.", "reset");
-                return;
-            } else if (userSpeech.contains("dial")) {
-                currentAction = "dial";
-                stepIndex = 1;
-                speakText("Tell me the digits.", "reset");
-                return;
-            } else if (userSpeech.contains("add contact")) {
-                currentAction = "add_contact";
-                stepIndex = 1;
-                speakText("Tell me the contact name.", "reset");
-                return;
-            }
-        }
+        // If it's a reasonably long number, proceed
+        if (isValidMalaysiaNumber(tempNumber) || tempNumber.length() >= 7) {
+            // Confirm to user and then attempt to call
+            speakText("You said " + tempNumber + ". Calling now.", "dial_confirm");
 
-        if ("call".equals(currentAction)) {
-            if (stepIndex == 1) {
-                tempName = userSpeech.trim();
-                speakConfirm("Did you say " + tempName + "?");
-                stepIndex = 2;
-            } else if (stepIndex == 2) {
-                if (userSpeech.contains("yes")) {
-                    String number = getContactNumber(tempName);
-                    if (number != null) {
-                        boolean success = makePhoneCall(number);
-                        if (!success) {
-                            speakText("Call failed. Say again to retry, or later to return to menu.", "reset");
-                            stepIndex = 3;
-                        } else resetCallFlow();
-                    } else {
-                        speakText("I don't have that contact saved. Returning to menu.", "reset");
-                        resetCallFlow();
+            // Try to make direct call if permission is granted
+            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_CALL);
+                    intent.setData(Uri.parse("tel:" + tempNumber));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Log.e("MainActivity", "direct call failed", e);
+                    // fallback to dialer
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_DIAL);
+                        intent.setData(Uri.parse("tel:" + tempNumber));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Exception ex) {
+                        speakText("Sorry, I couldn't open the phone app.", "reset");
                     }
-                } else {
-                    speakText("Okay, returning to menu.", "reset");
-                    resetCallFlow();
                 }
-            } else if (stepIndex == 3) {
-                if (userSpeech.contains("again")) {
-                    String number = findMatchingContact(tempName);
-                    if (number != null) makePhoneCall(number);
-                    resetCallFlow();
-                } else {
-                    speakText("Okay, returning to menu.", "reset");
-                    resetCallFlow();
-                }
-            }
-        } else if ("dial".equals(currentAction)) {
-            if (stepIndex == 1) {
-                tempNumber = cleanNumber(userSpeech);
-                if (isValidMalaysiaNumber(tempNumber)) {
-                    speakConfirm("Did you say " + tempNumber + "?");
-                    stepIndex = 2;
-                } else {
-                    speakText("That doesn't seem like a valid Malaysian number. Returning to menu.", "reset");
-                    resetCallFlow();
-                }
-            } else if (stepIndex == 2) {
-                if (userSpeech.contains("yes")) {
-                    boolean success = makePhoneCall(tempNumber);
-                    if (!success) {
-                        speakText("Call failed. Say again to retry, or later to return to menu.", "reset");
-                        stepIndex = 3;
-                    } else resetCallFlow();
-                } else {
-                    speakText("Okay, returning to menu.", "reset");
-                    resetCallFlow();
-                }
-            } else if (stepIndex == 3) {
-                if (userSpeech.contains("again")) {
-                    makePhoneCall(tempNumber);
-                    resetCallFlow();
-                } else {
-                    speakText("Okay, returning to menu.", "reset");
-                    resetCallFlow();
+            } else {
+                // Request permission and open dialer as fallback
+                ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CALL_PHONE}, 2);
+                try {
+                    Intent intent = new Intent(Intent.ACTION_DIAL);
+                    intent.setData(Uri.parse("tel:" + tempNumber));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                    speakText("Opening dialer. To allow automatic calling, please grant call permission.", "reset");
+                } catch (Exception e) {
+                    speakText("Sorry, I couldn't open the dialer.", "reset");
                 }
             }
-        } else if ("add_contact".equals(currentAction)) {
-            if (stepIndex == 1) {
-                tempName = userSpeech.trim();
-                speakText("Now tell me the number for " + tempName, "reset");
-                stepIndex = 2;
-            } else if (stepIndex == 2) {
-                tempNumber = cleanNumber(userSpeech);
-                if (isValidMalaysiaNumber(tempNumber)) {
-                    speakConfirm("Did you say " + tempName + " with number " + tempNumber + "?");
-                    stepIndex = 3;
-                } else {
-                    speakText("That doesn't seem like a valid Malaysian number. Returning to menu.", "reset");
-                    resetCallFlow();
-                }
-            } else if (stepIndex == 3) {
-                if (userSpeech.contains("yes")) {
-                    saveContact(tempName, tempNumber);
-                    speakText("Contact saved successfully. Returning to menu.", "reset");
-                    resetCallFlow();
-                } else if (userSpeech.contains("again")) {
-                    speakText("Okay, tell me the name again.", "reset");
-                    stepIndex = 1;
-                } else {
-                    speakText("Okay, returning to menu.", "reset");
-                    resetCallFlow();
-                }
-            }
+            // After dial attempt, reset flow
+            resetCallFlow();
+        } else {
+            speakText("That doesn't look like a valid number. Returning to menu.", "reset");
+            resetCallFlow();
         }
     }
-
 
     // =========================================================
     // COMMAND HANDLER
     // =========================================================
     private void processCommand(String command) {
-        command = command.toLowerCase().trim();
+        command = (command == null) ? "" : command.toLowerCase().trim();
+
+        // If we're currently in dial flow and expecting the number, route to dial handler
+        if ("dial".equals(currentAction) && stepIndex == 1) {
+            handleDialResponse(command);
+            return;
+        }
 
         // --- Global menu commands ---
         if (command.contains("menu") || command.contains("start")) {
@@ -854,12 +758,8 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         if (command.contains("again")) {
-            if (currentAction != null && stepIndex > 0) {
-                repeatLastStep();
-            } else {
-                speakText("There's nothing to repeat. Returning to main menu.", "reset");
-                resetCallFlow();
-            }
+            speakText("There's nothing to repeat. Returning to main menu.", "reset");
+            resetCallFlow();
             return;
         }
 
@@ -923,15 +823,22 @@ public class MainActivity extends AppCompatActivity {
         }
 
         // --- Battery ---
-        if (command.contains("battery") || command.contains("power")) {
+        if (command.contains("battery") || command.contains("power") || command.contains("battery status")) {
             getBatteryStatus();
-            resetCallFlow();
             return;
         }
 
-        // --- Calls / Dial / Add contact ---
-        if (command.contains("call") || command.contains("dial") || command.contains("add contact")) {
-            handleCallFlow(command);
+        // --- Dial ---
+        if (command.startsWith("dial") || command.equals("dial")) {
+            // If user said "dial <digits>" in one utterance, handle immediately
+            if (command.matches("^dial\\s+[0-9+\\s\\-()]+$")) {
+                String digits = command.replaceFirst("^dial\\s+", "");
+                // directly attempt dial without extra prompt
+                handleDialResponse(digits);
+                return;
+            }
+            // Otherwise start the dial voice prompt flow
+            startDialFlow();
             return;
         }
 
@@ -987,9 +894,16 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
 
-        // --- Weather ---
+        // --- Weather (trigger only on user request) ---
         if (command.contains("weather") || command.contains("temperature")) {
-            String city = command.replaceAll(".*in ", "").trim();
+            // If user says "weather in <city>", extract city; otherwise use default
+            String city = null;
+            if (command.contains(" in ")) {
+                city = command.replaceAll(".* in ", "").trim();
+            } else {
+                // If they said "weather" without city, use default
+                city = DEFAULT_WEATHER_CITY;
+            }
             fetchWeather(city);
             return;
         }
